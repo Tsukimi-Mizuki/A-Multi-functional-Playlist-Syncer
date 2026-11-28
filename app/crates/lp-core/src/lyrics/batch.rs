@@ -44,7 +44,8 @@ pub use task::{
     BatchScanView, BatchSummaryView,
 };
 pub use wordify::{
-    Converted, MIN_MATCH_RATIO, Mismatch, TIME_WINDOW_MS, WordLyricsProgressView,
+    Converted, LyricsKindEntryView, LyricsKindProgressSink, LyricsKindProgressView,
+    LyricsKindScanView, MIN_MATCH_RATIO, Mismatch, TIME_WINDOW_MS, WordLyricsProgressView,
     WordLyricsRequest, WordLyricsResultView, WordLyricsSummaryView, WordStatus, WordTarget,
     convert,
 };

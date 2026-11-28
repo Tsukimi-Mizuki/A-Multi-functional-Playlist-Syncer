@@ -107,6 +107,11 @@ impl AppPaths {
     pub fn webview_dir(&self) -> PathBuf {
         self.data_dir.join("webview")
     }
+
+    /// 本地歌词类型索引（SQLite）。只是缓存：删掉也能用，下次扫描会重新识别。
+    pub fn lyrics_index_file(&self) -> PathBuf {
+        self.data_dir.join("lyrics-index.sqlite")
+    }
 }
 
 fn is_blank(value: &str) -> bool {
@@ -574,6 +579,10 @@ mod tests {
         assert_eq!(
             paths.webview_dir(),
             PathBuf::from("D:\\data").join("webview")
+        );
+        assert_eq!(
+            paths.lyrics_index_file(),
+            PathBuf::from("D:\\data").join("lyrics-index.sqlite")
         );
     }
 

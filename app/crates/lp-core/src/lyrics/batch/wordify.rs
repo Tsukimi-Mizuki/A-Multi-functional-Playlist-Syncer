@@ -28,7 +28,8 @@ use super::task::{BatchJobError, BatchManager, file_name_of};
 use super::{BATCH_CONCURRENCY, BatchError, BatchLyricsService, LocalSong, resolve_local_info};
 use crate::download::pool::{Slot, Worker, run_pool};
 use crate::library::text::is_blank;
-use crate::lyrics::{LyricDocument, RawLyrics, notice, parser, scorer};
+use crate::lyrics::catalog::FileStamp;
+use crate::lyrics::{LyricDocument, LyricsKind, RawLyrics, kind, notice, parser, scorer};
 use crate::online::{OnlineError, OnlineMusicSource};
 use crate::settings::AppSettings;
 use crate::tags::AudioTagData;
@@ -62,9 +63,6 @@ static TIME_TAG: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("时间标签正则合法")
 });
-
-/// 歌词里有多大比例的行带着「夹在文字中间的时间标签」，就认为它已经是逐字歌词（方括号写法）。
-const BRACKET_WORD_RATIO: f64 = 0.3;
 
 /// 歌词放在哪里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -120,47 +118,17 @@ pub(super) enum Existing {
     Line,
 }
 
-pub(super) fn classify(text: Option<&str>) -> Existing {
-    let Some(text) = text.filter(|text| !is_blank(text)) else {
-        return Existing::Missing;
-    };
-    let document = parser::parse(&RawLyrics::from_lrc(text));
-    if document.is_empty() {
-        Existing::Untimed
-    } else if document.has_word_level() || is_bracket_word_level(&document) {
-        Existing::Word
-    } else {
-        Existing::Line
-    }
-}
-
-/// 方括号写法的逐字歌词：`[00:01.000]第[00:01.300]一[00:01.600]句[00:02.000]`——每个字前面是它的起始时间，
-/// 用的是和行时间一样的方括号（LDDC 等工具的「逐字 LRC」）。本程序的解析器只认尖括号的词标签，
-/// 会把这种行当成「文字里夹着方括号」的逐行歌词，所以这里单独认：一行正文里有时间标签，而且不只是行尾那一个。
+/// 判断现有歌词属于哪一类（与 crate::lyrics::kind 共用一套规则）。
 ///
-/// 只在行尾带一个时间标签的（`[开始]歌词[结束]`）是标了结束时间的**逐行**歌词，不算逐字；这种文件里的译文行也是这个样子。
-fn is_bracket_word_level(document: &LyricDocument) -> bool {
-    let lines: Vec<&str> = document
-        .lines
-        .iter()
-        .map(|line| line.text.trim())
-        .filter(|text| !text.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return false;
+/// 纯音乐提示行（「纯音乐，请欣赏」）在这里按逐行处理：会照常去搜，多半得到「没有逐字歌词」，
+/// 与之前的行为一致。
+pub(super) fn classify(text: Option<&str>) -> Existing {
+    match kind::classify(text) {
+        LyricsKind::Missing => Existing::Missing,
+        LyricsKind::Untimed => Existing::Untimed,
+        LyricsKind::Word => Existing::Word,
+        LyricsKind::Line | LyricsKind::Instrumental => Existing::Line,
     }
-    let inner = lines
-        .iter()
-        .filter(|text| {
-            let mut tags = TIME_TAG.find_iter(text);
-            match (tags.next(), tags.next()) {
-                (Some(_), Some(_)) => true,
-                (Some(only), None) => only.end() != text.len(),
-                _ => false,
-            }
-        })
-        .count();
-    inner as f64 >= BRACKET_WORD_RATIO * lines.len() as f64
 }
 
 /// 转换成功的结果。
@@ -504,6 +472,40 @@ impl BatchLyricsService {
             .map(|lyrics| lyrics.text)
     }
 
+    /// 读一个文件现有的歌词类型（内嵌歌词优先，没有再看旁边同名的 .lrc），并返回文件的时间戳与大小。
+    ///
+    /// 时间戳用来判断歌词类型索引里的结论是否还新鲜；拿不到文件信息或读不了标签时返回失败，
+    /// 扫描方会把这首歌标成「读取失败」并且不写索引。
+    pub(super) async fn local_lyrics_kind(
+        &self,
+        file_path: &Path,
+    ) -> Result<(FileStamp, LyricsKind), BatchError> {
+        if !file_path.is_file() {
+            return Err(BatchError::Failed("文件不存在".to_owned()));
+        }
+        let target = file_path.to_path_buf();
+        let stamp = tokio::task::spawn_blocking(move || {
+            std::fs::metadata(&target)
+                .ok()
+                .and_then(|metadata| FileStamp::of(&metadata))
+        })
+        .await
+        .map_err(|error| BatchError::Failed(format!("读取文件信息失败：{error}")))?;
+        let Some(stamp) = stamp else {
+            return Err(BatchError::Failed("无法读取文件信息".to_owned()));
+        };
+        let embedded = self
+            .read_tags(file_path)
+            .await?
+            .and_then(|info| info.lyrics)
+            .filter(|text| !is_blank(text));
+        let text = match embedded {
+            Some(text) => Some(text),
+            None => self.read_sidecar_text(file_path).await,
+        };
+        Ok((stamp, kind::classify(text.as_deref())))
+    }
+
     /// 预览：这首歌的歌词能不能换成逐字的。只联网、不写文件。
     pub(super) async fn plan_word_lyrics(
         &self,
@@ -789,10 +791,49 @@ pub struct WordLyricsSummaryView {
     pub results: Vec<WordLyricsResultView>,
 }
 
+/// 扫描歌词类型时一首歌的结论。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsKindEntryView {
+    /// 完整路径。
+    pub file_path: String,
+    /// 识别出的类型（[crate::lyrics::LyricsKind::as_str]）；读不了这个文件时为 `None`。
+    pub kind: Option<&'static str>,
+}
+
+/// 扫描歌词类型的结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsKindScanView {
+    /// 请求的文件总数（去重后）。
+    pub total: usize,
+    /// 每首歌的类型，按请求顺序；读取失败的那首 `kind` 为 `None`。
+    pub entries: Vec<LyricsKindEntryView>,
+}
+
+/// `lyrics:kinds:progress` 事件的载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsKindProgressView {
+    /// 已识别完的文件数。
+    pub completed: usize,
+    /// 总数。
+    pub total: usize,
+}
+
+/// 扫描阶段一个文件的结果：给界面的类型，以及需要写回索引的记录（缓存命中时没有）。
+struct ScannedFile {
+    entry: LyricsKindEntryView,
+    fresh: Option<(String, FileStamp, LyricsKind)>,
+}
+
 /// 预览阶段算好、等确认后写入的结果，按小写路径存。
 pub(super) type WordPlans = Arc<std::sync::Mutex<HashMap<String, WordPlan>>>;
 
 type WordProgressSink = Arc<dyn Fn(WordLyricsProgressView) + Send + Sync>;
+
+/// 扫描歌词类型时逐文件汇报进度的回调。
+pub type LyricsKindProgressSink = Arc<dyn Fn(LyricsKindProgressView) + Send + Sync>;
 
 fn plans_of(plans: &WordPlans) -> std::sync::MutexGuard<'_, HashMap<String, WordPlan>> {
     plans
@@ -1006,6 +1047,157 @@ impl BatchManager {
             cancelled,
             results,
         })
+    }
+}
+
+impl BatchManager {
+    /// 扫描这些文件现有的歌词类型：内嵌歌词优先，没有再看旁边同名的 .lrc。只读文件，不联网、不写音频。
+    ///
+    /// 结论会记在歌词类型索引里（[crate::lyrics::catalog::LyricsCatalog]）：文件的修改时间与大小
+    /// 都没变就直接用上次的结论。索引只是缓存，打不开或写不进去时照常返回识别结果。
+    ///
+    /// 不占批量任务槽（不写文件），最多 [`BATCH_CONCURRENCY`] 个文件并发。
+    pub async fn scan_lyrics_kinds(
+        &self,
+        request: WordLyricsRequest,
+        progress: LyricsKindProgressSink,
+    ) -> Result<LyricsKindScanView, BatchJobError> {
+        let files = unique_files(&request);
+        if files.is_empty() {
+            return Err(BatchJobError {
+                kind: "noFiles",
+                message: "没有可识别歌词类型的音频文件。".to_owned(),
+            });
+        }
+        let total = files.len();
+        let keys: Vec<String> = files
+            .iter()
+            .map(|path| path.to_string_lossy().to_lowercase())
+            .collect();
+        let cached = Arc::new(self.cached_kinds(&keys).await);
+        let completed = Arc::new(AtomicUsize::new(0));
+        // 只是读文件，不用批量任务的取消令牌：换清单时旧的一次扫描自己跑完就好。
+        let cancel = CancelToken::new();
+        let worker: Arc<Worker<PathBuf, ScannedFile>> = {
+            let service = Arc::clone(&self.service);
+            let progress = Arc::clone(&progress);
+            let completed = Arc::clone(&completed);
+            let cached = Arc::clone(&cached);
+            Arc::new(move |_index, path: PathBuf| {
+                let service = Arc::clone(&service);
+                let progress = Arc::clone(&progress);
+                let completed = Arc::clone(&completed);
+                let cached = Arc::clone(&cached);
+                Box::pin(async move {
+                    let key = path.to_string_lossy().to_lowercase();
+                    let scan = match service.local_lyrics_kind(&path).await {
+                        Ok((stamp, kind)) => {
+                            // 文件没变就用索引里的结论；变了（或没记录）才重新识别的结果写回索引。
+                            let (kind, fresh) = match cached.get(&key) {
+                                Some((old_stamp, old_kind)) if *old_stamp == stamp => {
+                                    (*old_kind, None)
+                                }
+                                _ => (kind, Some((key, stamp, kind))),
+                            };
+                            ScannedFile {
+                                entry: LyricsKindEntryView {
+                                    file_path: path.to_string_lossy().into_owned(),
+                                    kind: Some(kind.as_str()),
+                                },
+                                fresh,
+                            }
+                        }
+                        Err(_) => ScannedFile {
+                            entry: LyricsKindEntryView {
+                                file_path: path.to_string_lossy().into_owned(),
+                                kind: None,
+                            },
+                            fresh: None,
+                        },
+                    };
+                    let done = completed.fetch_add(1, Ordering::SeqCst) + 1;
+                    progress(LyricsKindProgressView {
+                        completed: done,
+                        total,
+                    });
+                    Some(scan)
+                })
+            })
+        };
+        let slots = run_pool(files.clone(), BATCH_CONCURRENCY, &cancel, worker).await;
+
+        let mut entries = Vec::with_capacity(total);
+        let mut fresh = Vec::new();
+        for (path, slot) in files.iter().zip(slots) {
+            match slot {
+                Slot::Done(scan) => {
+                    fresh.extend(scan.fresh);
+                    entries.push(scan.entry);
+                }
+                Slot::Panicked | Slot::NotRun => entries.push(LyricsKindEntryView {
+                    file_path: path.to_string_lossy().into_owned(),
+                    kind: None,
+                }),
+            }
+        }
+        self.store_kinds(&fresh).await;
+
+        let count = |wanted: LyricsKind| {
+            entries
+                .iter()
+                .filter(|entry| entry.kind == Some(wanted.as_str()))
+                .count()
+        };
+        let failed = entries.iter().filter(|entry| entry.kind.is_none()).count();
+        self.logs.info(format!(
+            "识别本地歌词类型：{total} 首（逐行 {}，逐字 {}，纯音乐 {}，无时间轴 {}，无歌词 {}，读取失败 {failed}）",
+            count(LyricsKind::Line),
+            count(LyricsKind::Word),
+            count(LyricsKind::Instrumental),
+            count(LyricsKind::Untimed),
+            count(LyricsKind::Missing),
+        ));
+        Ok(LyricsKindScanView { total, entries })
+    }
+
+    /// 读索引；打不开或读不出来都只记警告，当作没有缓存、全部重新识别。
+    async fn cached_kinds(&self, keys: &[String]) -> HashMap<String, (FileStamp, LyricsKind)> {
+        let Some(catalog) = &self.catalog else {
+            return HashMap::new();
+        };
+        let catalog = Arc::clone(catalog);
+        let keys = keys.to_vec();
+        match tokio::task::spawn_blocking(move || catalog.get_many(&keys)).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(error)) => {
+                self.logs
+                    .warning(format!("{error}，本次重新识别全部文件的歌词类型"));
+                HashMap::new()
+            }
+            Err(error) => {
+                self.logs.warning(format!(
+                    "读取歌词类型索引失败：{error}，本次重新识别全部文件的歌词类型"
+                ));
+                HashMap::new()
+            }
+        }
+    }
+
+    /// 把这次重新识别的结论写回索引；失败只记警告——索引只是缓存，下次扫描会重来。
+    async fn store_kinds(&self, entries: &[(String, FileStamp, LyricsKind)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let Some(catalog) = &self.catalog else {
+            return;
+        };
+        let catalog = Arc::clone(catalog);
+        let entries = entries.to_vec();
+        match tokio::task::spawn_blocking(move || catalog.upsert(&entries)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => self.logs.warning(error.to_string()),
+            Err(error) => self.logs.warning(format!("写入歌词类型索引失败：{error}")),
+        }
     }
 }
 

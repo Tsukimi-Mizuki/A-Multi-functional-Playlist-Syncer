@@ -19,7 +19,9 @@
 //!   在线来源一律用 [`notice::parse_online`] 解析，不直接调 [`parser::parse`]。
 
 pub mod batch;
+pub mod catalog;
 pub mod html;
+pub mod kind;
 pub mod krc;
 pub mod models;
 pub mod notice;
@@ -29,6 +31,8 @@ pub mod scorer;
 pub mod service;
 mod zlib;
 
+pub use catalog::{FileStamp, LyricsCatalog};
+pub use kind::LyricsKind;
 pub use models::{LyricDocument, LyricLine, LyricWord, RawLyrics};
 pub use service::{
     LYRICS_SOURCE_LABEL, LyricsError, LyricsErrorKind, LyricsLookup, LyricsMode, LyricsPreview,

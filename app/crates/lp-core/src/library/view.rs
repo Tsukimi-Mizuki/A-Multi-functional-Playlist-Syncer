@@ -78,6 +78,9 @@ pub struct LocalMatchView {
     pub local_title: Option<String>,
     /// 本地文件的歌手。
     pub local_artist: Option<String>,
+    /// 本地歌词的类型：none（没有歌词）/ untimed（没有时间轴）/ line（逐行）/ word（逐字）/
+    /// instrumental（纯音乐）。未匹配到本地文件、或文件是未解密的 NCM 时为 null。
+    pub local_lyrics_kind: Option<&'static str>,
 }
 
 /// 对比后的统计（按歌单里的行数算，重复的歌曲各算一行，与 C# 一致）。
@@ -175,6 +178,7 @@ fn view_of(matched: &SongMatch, song: &NeteaseSong, tracks: &[LocalTrack]) -> Lo
         format: track.and_then(|t| t.format.clone()),
         local_title: track.map(|t| t.title.clone()),
         local_artist: track.and_then(|t| t.artist.clone()),
+        local_lyrics_kind: track.and_then(|t| t.lyrics_kind).map(|kind| kind.as_str()),
     }
 }
 

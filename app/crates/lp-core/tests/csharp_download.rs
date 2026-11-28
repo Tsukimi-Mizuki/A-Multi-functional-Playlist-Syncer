@@ -417,6 +417,7 @@ async fn run_scenario(scenario: &Value) -> Observed {
                         netease_id: None,
                         has_cover: false,
                         title_from_file_name: false,
+                        lyrics_kind: None,
                     }
                 });
                 SyncRequest {

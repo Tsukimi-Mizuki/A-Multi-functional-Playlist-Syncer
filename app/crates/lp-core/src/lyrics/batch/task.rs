@@ -16,6 +16,7 @@ use super::{
 };
 use crate::download::pool::{Slot, Worker, run_pool};
 use crate::logs::LogHub;
+use crate::lyrics::catalog::LyricsCatalog;
 use crate::models::OnlineSourcePriority;
 use crate::settings::AppSettings;
 use crate::utilities::CancelToken;
@@ -234,6 +235,8 @@ pub struct BatchManager {
     pub(super) slot: JobSlot,
     /// 「歌词转逐字」预览阶段算好、等用户确认后写入的结果（见 `wordify`）。
     pub(super) word_plans: WordPlans,
+    /// 本地歌词类型索引（SQLite）。打开失败时为 `None`：功能照常，只是每次都要重新识别。
+    pub(super) catalog: Option<Arc<LyricsCatalog>>,
 }
 
 impl BatchManager {
@@ -244,7 +247,14 @@ impl BatchManager {
             logs,
             slot: JobSlot::default(),
             word_plans: WordPlans::default(),
+            catalog: None,
         }
+    }
+
+    /// 接上本地歌词类型索引（数据目录下的 `lyrics-index.sqlite`）。打开失败时传 `None`。
+    pub fn with_catalog(mut self, catalog: Option<Arc<LyricsCatalog>>) -> Self {
+        self.catalog = catalog;
+        self
     }
 
     /// 扫描目录里的音频文件。

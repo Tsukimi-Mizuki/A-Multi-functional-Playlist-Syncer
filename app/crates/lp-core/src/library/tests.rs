@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::logs::{LogHub, LogLevel};
+use crate::lyrics::LyricsKind;
 use crate::ncm::{NcmDecoder, NcmDecryptResult, NcmError, NcmFileInfo, NcmMetadata};
 use crate::netease::{AlbumRef, ArtistRef, NeteaseSong};
 use crate::tags::{AudioTagData, AudioTagInfo, AudioTagService, TagError};
@@ -262,6 +263,76 @@ fn scan_uses_tag_metadata_for_audio_files() {
     assert!(!track.is_ncm);
     assert_eq!(track.netease_id, Some(186_016));
     assert!(!track.title_from_file_name);
+    assert_eq!(track.lyrics_kind, Some(LyricsKind::Line));
+}
+
+#[test]
+fn scan_records_the_local_lyrics_kind_from_embedded_lyrics_and_sidecar_files() {
+    let f = Fixture::new();
+    let line = f.file("逐行.mp3");
+    f.tags.set(
+        &line,
+        AudioTagInfo {
+            lyrics: Some("[00:01.00]第一句\n[00:05.00]第二句".into()),
+            ..AudioTagInfo::default()
+        },
+    );
+    let word = f.file("逐字.mp3");
+    f.tags.set(
+        &word,
+        AudioTagInfo {
+            lyrics: Some("[00:01.00]<00:01.00>第<00:01.30>一<00:01.60>句".into()),
+            ..AudioTagInfo::default()
+        },
+    );
+    let instrumental = f.file("纯音乐.mp3");
+    f.tags.set(
+        &instrumental,
+        AudioTagInfo {
+            lyrics: Some("[00:00.00]纯音乐，请欣赏".into()),
+            ..AudioTagInfo::default()
+        },
+    );
+    // 内嵌没有歌词：看旁边同名的 .lrc（用户曲库多数歌词都在这里）。
+    let sidecar = f.file("歌词文件.flac");
+    f.tags.set(&sidecar, tag_info("歌词文件", "某人", 100_000));
+    fs::write(
+        f.root().join("歌词文件.lrc"),
+        "[00:01.00]<00:01.00>逐<00:01.30>字".as_bytes(),
+    )
+    .unwrap();
+    let none = f.file("没有歌词.mp3");
+    f.tags.set(&none, tag_info("没有歌词", "某人", 100_000));
+    f.file("加密.ncm");
+
+    let tracks = f.scan().tracks;
+
+    assert_eq!(
+        find(&tracks, "逐行.mp3").lyrics_kind,
+        Some(LyricsKind::Line)
+    );
+    assert_eq!(
+        find(&tracks, "逐字.mp3").lyrics_kind,
+        Some(LyricsKind::Word)
+    );
+    assert_eq!(
+        find(&tracks, "纯音乐.mp3").lyrics_kind,
+        Some(LyricsKind::Instrumental)
+    );
+    assert_eq!(
+        find(&tracks, "歌词文件.flac").lyrics_kind,
+        Some(LyricsKind::Word),
+        "内嵌没有歌词时读同名的 .lrc"
+    );
+    assert_eq!(
+        find(&tracks, "没有歌词.mp3").lyrics_kind,
+        Some(LyricsKind::Missing)
+    );
+    assert_eq!(
+        find(&tracks, "加密.ncm").lyrics_kind,
+        None,
+        "未解密的 NCM 读不出歌词，扫描阶段不知道类型"
+    );
 }
 
 #[test]
@@ -652,6 +723,7 @@ fn track(
         netease_id,
         has_cover: false,
         title_from_file_name: false,
+        lyrics_kind: None,
     }
 }
 
@@ -1115,6 +1187,20 @@ fn duplicated_songs_in_a_playlist_share_the_first_match() {
 }
 
 #[test]
+fn the_view_reports_the_local_lyrics_kind() {
+    let s = song(1, "晴天", &["周杰伦"], 269_000, None);
+    let mut local = plain("/music/晴天.flac", "晴天", "周杰伦", 269_000);
+    local.lyrics_kind = Some(LyricsKind::Word);
+    let locals = [local];
+    let matches = run(std::slice::from_ref(&s), &locals);
+    let view = build_match_view(1, "/music", &[s], &locals, &matches);
+
+    assert_eq!(view.matches[0].local_lyrics_kind, Some("word"));
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["matches"][0]["localLyricsKind"], "word");
+}
+
+#[test]
 fn the_view_serializes_to_camel_case_with_stable_names() {
     let s = song(1, "晴天", &["周杰伦"], 269_000, None);
     let locals = [track(
@@ -1136,6 +1222,8 @@ fn the_view_serializes_to_camel_case_with_stable_names() {
     assert_eq!(json["matches"][0]["method"], "neteaseId");
     assert_eq!(json["matches"][0]["fileName"], "晴天.ncm");
     assert_eq!(json["matches"][0]["songId"], 1);
+    // 未解密的 NCM 读不出歌词：类型为 null，界面不显示。
+    assert!(json["matches"][0]["localLyricsKind"].is_null());
     assert_eq!(json["stats"]["ncm"], 1);
 
     let unscanned = serde_json::to_value(unscanned_view(1, "C:\\music", 5)).unwrap();

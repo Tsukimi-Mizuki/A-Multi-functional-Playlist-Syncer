@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef } from 'react'
-import { availabilityLabel, methodLabel, type LocalMatch } from '../api/library'
+import { availabilityLabel, lyricsKindLabel, methodLabel, type LocalMatch } from '../api/library'
 import type { Song } from '../api/playlists'
 import { artistText, formatDuration, formatFileSize } from '../lib/format'
 import { useVirtualRows } from '../lib/virtual'
@@ -18,6 +18,7 @@ function localTooltip(match: LocalMatch | null): string {
     `匹配方式：${methodLabel(match.method)}${score}`,
     `路径：${match.path}`,
   ]
+  if (match.localLyricsKind !== null) lines.push(`歌词：${lyricsKindLabel(match.localLyricsKind)}（文件里内嵌的，或旁边同名的 .lrc）`)
   if (match.availability === 'ncm') lines.push('这是未解密的 NCM 文件，需要先解密才能播放')
   return lines.join('\n')
 }
@@ -158,10 +159,23 @@ const SongRow = memo(function SongRow({
       <span
         className="song-cell song-local"
         role="cell"
-        aria-label={`本地状态：${match ? availabilityLabel(match.availability) : '尚未对比'}`}
+        aria-label={
+          match
+            ? `本地状态：${availabilityLabel(match.availability)}${
+                match.localLyricsKind !== null ? `，歌词：${lyricsKindLabel(match.localLyricsKind)}` : ''
+              }`
+            : '本地状态：尚未对比'
+        }
         title={localTooltip(match)}
       >
-        {match ? <span className={`local-badge local-${match.availability}`}>{availabilityLabel(match.availability)}</span> : '—'}
+        {match ? (
+          <>
+            <span className={`local-badge local-${match.availability}`}>{availabilityLabel(match.availability)}</span>
+            {match.localLyricsKind !== null && <span className="local-lyrics">{lyricsKindLabel(match.localLyricsKind)}</span>}
+          </>
+        ) : (
+          '—'
+        )}
       </span>
       <TransferCell state={transfer} />
       <span className="song-cell song-action" role="cell">

@@ -69,7 +69,7 @@ lp-core（app/crates/lp-core，无 Tauri 依赖）
 | 下载 / 同步 | `set_quality`、`download_tracks`、`download_missing`（`trackIds`：确认框里仍勾选的歌，只下载其中仍然缺失的）、`sync_playlist`、`download_cancel` |
 | 在线匹配 | `online_search`、`online_load_result`、`lyrics_source_fetch`、`get_match_threshold`；在线标签：`online_tag_candidates`、`online_cover_size`、`online_load_tags` |
 | 批量获取 | `batch_scan`、`batch_run`、`batch_cancel` |
-| 歌词转逐字 | `word_lyrics_preview`、`word_lyrics_apply`（取消用 `batch_cancel`） |
+| 歌词转逐字 | `scan_lyrics_kinds`（列出文件后识别每首歌的歌词类型）、`word_lyrics_preview`、`word_lyrics_apply`（取消用 `batch_cancel`） |
 | 编辑器 / 拖放 | `editor_get_state`、`editor_remember_options`、`resolve_drop`、`take_startup_file` |
 | 设置 / 外观 | `get_settings`、`save_settings`（只传改动的键）、`preview_appearance`（不写盘） |
 | 更新 | `check_for_updates`（`manual` 为 false 且关了自动检查时不联网、返回 `null`；失败是 `{ kind: network \| rateLimited \| noRelease \| invalid, message }`）、`ignore_update`、`open_release_page` |
@@ -84,6 +84,7 @@ lp-core（app/crates/lp-core，无 Tauri 依赖）
 | `download:started` / `download:progress` | 任务计划 / 逐曲进度（阶段、百分比、字节、最后一条带 `finish`） |
 | `batch:progress` | `{ completed, total, index, path, fileName, stage: started \| finished, result }` |
 | `wordlyrics:progress` | 同上的结构；`result` 是 `{ filePath, fileName, status, message, sourceLabel, targets, keepsTranslation }`（预览与转换共用） |
+| `lyrics:kinds:progress` | `{ completed, total }`（识别歌词类型的进度，逐文件发） |
 
 另外，拖放用 Tauri 窗口事件 `tauri://drag-enter / over / drop / leave`，前端 `useFileDrop` 监听。命令载荷与字段的完整列表见 `app/src/api/*.ts` 和 `docs/TAURI_REWRITE.md`。
 
@@ -116,6 +117,7 @@ lp-core（app/crates/lp-core，无 Tauri 依赖）
 ### 本地对比
 
 1. 扫描目录（扩展名 `.mp3 .flac .m4a .mp4 .ogg .opus .wav .ncm`，最多 8 个线程并行读标签，结果按路径排序；符号链接不跟随，无权限目录跳过并计数）：普通音频读标签，NCM 读文件头内嵌元数据；标题 / 歌手缺失时从文件名推断。
+   扫描时顺便判断本地歌词的类型（标签里内嵌的歌词优先，没有就读旁边同名的 `.lrc`）：逐字 / 逐行 / 纯音乐提示 / 没有时间轴 / 没有歌词，界面的「本地状态」在徽标下面显示。未解密的 NCM 读不出歌词，显示为空。判断规则在 `lyrics::kind`，与「歌词转逐字」共用（方括号写法的逐字 LRC 也算逐字，只在行尾带结束时间的不算）。
 2. 匹配（`library::matcher`）：第一阶段网易云 ID 精确匹配（`LunaticPrincess:<id>` 注释，或客户端文件里的 `163 key(Don't modify):<base64>`——AES-128-ECB 解出 `music:{...}` 取 `musicId`）；第二阶段所有候选进优先队列，综合分 = 标题 0.55 + 歌手 0.30 + 时长 0.15，**阈值固定 0.72**，每首本地文件最多匹配一首歌单曲。
 3. `LibraryManager` 在内存里缓存最近一次扫描结果（曲库目录文本变了自动作废），同一时间只跑一个扫描，进度节流；歌单里重复出现的同一首歌沿用第一次出现那一行的匹配结果。
 
@@ -174,13 +176,14 @@ lp-core（app/crates/lp-core，无 Tauri 依赖）
 - 读取 → 编辑 → `write_tags(replaceAll: true)` 保存 → 重新读取；保存保留网易云 ID 标记，没提供封面则封面不动，`removeCover` 才删除。
 - **多值字段的保存**（`useLyricsEditor::multiValuePlan`）：艺术家等多值字段在界面上是用 `/` 接起来的一行字。保存时：这行字还是在线结果接出来的那一串 → `artists` 用在线结果的歌手清单（`OnlineSong.artists`，边界是来源给的）；这行字和打开文件时一样 → 字段名放进 `keep`，后端不碰文件里的这个字段（`AudioTagData::keep` 优先于 `replace_all`、给的值与 `clear`；备注不支持）；用户改过 → 按 `/ ; ； 、` 拆。套用了在线清单而文字没变时也算「有未保存的修改」。
 - **歌词转逐字**（主界面标题栏的「歌词转逐字」按钮，打开专用窗口 `WordLyricsDialog` + `useWordLyrics`；后端在 `lyrics::batch::wordify`；用户 2026-11-16 提出）：把选中的歌（没选就是全部）现有的**逐行**歌词换成逐字歌词。逐字时间从逐行歌词里算不出来，所以做法是重新找到同一首歌、把平台的逐字歌词取回来替换：
+  0. 列出文件后先调 `scan_lyrics_kinds` 识别每首歌现有的歌词类型（内嵌歌词优先，没有则读同名 `.lrc`；判定在 `lyrics::kind`，与主界面本地状态用的是同一套规则：空白 / 无时间轴 / 逐行 / 逐字（含方括号写法）/ 纯音乐，纯音乐 = 每个非空正文行都含「纯音乐 / 純音樂 / instrumental」）。结论写进数据目录的 SQLite 索引 `lyrics-index.sqlite`（表 `lyrics_kind(path, mtime_ms, size, kind, checked_at)`）：路径、修改时间、大小都没变就用缓存，文件改过自动重新识别。界面多一列「歌词类型」，列表上方一组「歌词类型」复选框（逐行 / 逐字 / 纯音乐 / 无时间轴 / 无歌词，默认只勾逐行）。复选框同时决定下方列表显示哪些歌——只列出勾选类型的歌（每项后面带这类歌的数量），切换勾选会清空已有选择；预览与转换只提交「勾选类型 ∩ 选中的歌」；转换完成后重新识别被转换的那几首。索引打不开时只在运行日志里提示，本次不记结果。
   1. 读现有歌词——内嵌的与旁边同名的 `.lrc`，两处各自判断。已经是逐字的（尖括号词标签，或方括号写法 `[时间]字[时间]字[时间]`——一行正文里有不在行尾的时间标签）、没有歌词的、没有时间轴的都不动；只在行尾带一个结束时间的 `[开始]歌词[结束]` 仍然是逐行歌词。
   2. 按标题 / 歌手 / 时长搜索（规则与批量在线获取相同），依次问 QQ 音乐、网易云音乐、备用词源；只取歌词、不下载封面（`OnlineMusicSearch::get_lyrics_details`）。
   3. **核对是不是同一个版本**（`convert`）：逐字歌词的每一行去现有歌词里找起始时间相差不超过 1.5 秒、文字相同或相近的行（去掉时间标签、NFKC、只留字母数字后比较；4 个字以上的句子相似度 ≥ 0.7 也算，因为各平台同一句常差一两个字；两边断行不同、一行被拆成几行的也认）。对上的不到 60% 就不换，换下一个来源再试。这一步是为了不把现场版、重录版的歌词换上去。
   4. 现有歌词带译文的（译文行紧跟原文行、时间相同），译文按对上的行原样搬到逐字歌词上；平台声明与 `//` 不算译文。开头的 `[ti:]` `[ar:]` 等说明标签保留，`[offset:]` 不留（核对时已经算进去了）。
   5. 写回原处：内嵌的写进音频标签（只写歌词）；`.lrc` 里的写回 `.lrc`（`tags::sidecar::write_sidecar_lyrics`：先把原文件备份到同目录 `_backup\`，已有同名备份不覆盖；保留 BOM 与换行风格；临时文件 + 改名）。**这是程序唯一会写 `.lrc` 的地方**，仍然从不删除 `.lrc`。
   分两步：`word_lyrics_preview` 只联网、不写文件，每首歌的结论（可以转换 / 已是逐字 / 没有歌词 / 没找到 / 没有逐字版本 / 版本对不上）显示在列表的状态栏；有能换的才弹确认框，确认后 `word_lyrics_apply` 写入——用的是预览时留在后端内存里的结果，不再联网，写之前重读文件，歌词被改过就不写。与批量在线获取共用一个任务槽，用 `batch_cancel` 取消。写出的逐字歌词是尖括号写法的增强 LRC（与下载时写进标签的一样；用户确认过不改成方括号写法）。
-  窗口只有歌曲列表（文件名 / 状态 / 所在目录）：打开时列出曲库目录里的歌（目录不存在就等用户选），也可以另选目录或把文件、文件夹拖进窗口；单击 / Ctrl / Shift / Ctrl+A / 方向键选歌，不选就是全部。最初（v2.3）入口是批量修改标签底部的一个按钮，要先进歌词编辑器再进批量窗口才找得到，2026-11-17 按用户要求搬到主界面，批量窗口里的按钮拿掉了。
+  窗口只有歌曲列表（文件名 / 状态 / 歌词类型 / 所在目录）：打开时列出曲库目录里的歌（目录不存在就等用户选），也可以另选目录或把文件、文件夹拖进窗口；单击 / Ctrl / Shift / Ctrl+A / 方向键选歌，不选就是全部。最初（v2.3）入口是批量修改标签底部的一个按钮，要先进歌词编辑器再进批量窗口才找得到，2026-11-17 按用户要求搬到主界面，批量窗口里的按钮拿掉了。
 - **同名歌词文件**：`read_tags` 读完标签后，若文件里没有内嵌歌词，就读旁边同名的 `.lrc`（`tags::sidecar::read_sidecar_lyrics`：UTF-8 / 带 BOM 的 UTF-16，上限 2 MB，任何问题都当作没有）放进 `TagView.sidecarLyrics`。编辑器把它填进歌词框（不算「有未保存的修改」），歌词标题下与状态栏注明来源；保存时随表单写进音频标签，`.lrc` 文件本身不动。批量修改标签的列表行同样回落（`TagRowView.lyricsFile` 是歌词文件名），「查看标签」也显示它。
 - 封面旁显示格式、像素尺寸、大小与图片类型（`TagView` 的 `coverMimeType` / `coverWidth` / `coverHeight` / `coverSize` / `coverPictureType`；换成本地图片或在线封面时显示新图片的参数，类型是保存时写入的「正面封面」）。
 - 拖放：`useFileDrop` 监听 `tauri://drag-*`；离开后 180 ms 才隐藏提示层（期间再次进入则取消，避免闪烁）。`editor::resolve_drop` 把拖入的目标展开成音频文件（文件直接取；文件夹展开为其中含子文件夹的全部音频，规则同批量获取扫描目录；按拖入顺序、不区分大小写去重）：只有一首时用编辑器打开（`audio`），两首及以上交给「批量修改标签」（`batch` + `files`，窗口里显示「拖入的 N 首音频」，不再扫描目录，「改用目录…」可切回），一首都没有时拖入了 `.ncm` 就提示改用「导入 NCM」，否则给出第一个失败原因；无法处理的目标跳过并在日志里说明。编辑器开着时由编辑器处理（多首打开叠在它上面的批量窗口）；批量窗口开着时新拖入的文件（一首也算）替换它的清单，正在处理时只提示、不替换。C# 版拖入多个只打开第一个，这里有意不同。

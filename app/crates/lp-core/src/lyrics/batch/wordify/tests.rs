@@ -1,10 +1,11 @@
 //! 歌词转逐字的测试。样例里的「歌词」都是为测试编的句子。
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::logs::LogHub;
+use crate::lyrics::LyricsCatalog;
 use crate::online::OnlineMusicSource::{Netease, QqMusic};
 use crate::online::test_support::{
     StubFallback, StubOnline, StubTags, line_candidate, song, tag_info,
@@ -695,4 +696,148 @@ fn views_serialize_to_camel_case() {
 
     let request: WordLyricsRequest = serde_json::from_str(r#"{"files":["a.mp3"]}"#).unwrap();
     assert_eq!(request.files, vec!["a.mp3".to_owned()]);
+
+    // 歌词类型扫描的视图：camelCase，读不出来的文件 kind 是 null。
+    let scan = LyricsKindScanView {
+        total: 2,
+        entries: vec![
+            LyricsKindEntryView {
+                file_path: r"D:\a\歌.mp3".to_owned(),
+                kind: Some("word"),
+            },
+            LyricsKindEntryView {
+                file_path: r"D:\a\坏.flac".to_owned(),
+                kind: None,
+            },
+        ],
+    };
+    let json = serde_json::to_value(&scan).unwrap();
+    assert_eq!(json["total"], 2);
+    assert_eq!(json["entries"][0]["filePath"], r"D:\a\歌.mp3");
+    assert_eq!(json["entries"][0]["kind"], "word");
+    assert!(json["entries"][1]["kind"].is_null());
+    let progress = serde_json::to_value(LyricsKindProgressView {
+        completed: 1,
+        total: 2,
+    })
+    .unwrap();
+    assert_eq!(progress["completed"], 1);
+    assert_eq!(progress["total"], 2);
+}
+
+// ---- 扫描本地歌词类型 ----
+
+fn kind_recorder() -> (
+    Arc<Mutex<Vec<LyricsKindProgressView>>>,
+    LyricsKindProgressSink,
+) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    let sink: LyricsKindProgressSink =
+        Arc::new(move |progress| seen.lock().unwrap().push(progress));
+    (events, sink)
+}
+
+fn plain_manager(tags: &Arc<StubTags>) -> BatchManager {
+    BatchManager::new(
+        Arc::new(service(tags, &online(None, None), vec![])),
+        LogHub::new(),
+    )
+}
+
+#[tokio::test]
+async fn scan_reports_the_lyrics_kind_of_each_file_in_input_order() {
+    let temp = TempDir::new();
+    let line = file(&temp, "line.mp3");
+    let absent = temp.path().join("missing.mp3");
+    let tags = StubTags::with(info_with(Some(&line_lrc())));
+    let manager = plain_manager(&tags);
+    let (events, sink) = kind_recorder();
+
+    let scan = manager
+        .scan_lyrics_kinds(request(&[line.clone(), absent.clone()]), sink)
+        .await
+        .unwrap();
+
+    assert_eq!(scan.total, 2);
+    assert_eq!(scan.entries[0].file_path, line.to_string_lossy());
+    assert_eq!(scan.entries[0].kind, Some("line"));
+    // 文件不存在：读不出来，不给类型，也不影响其他文件。
+    assert_eq!(scan.entries[1].file_path, absent.to_string_lossy());
+    assert_eq!(scan.entries[1].kind, None);
+
+    let seen = events.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|event| event.total == 2));
+    assert_eq!(seen.last().unwrap().completed, 2);
+}
+
+#[tokio::test]
+async fn scan_reads_the_sidecar_lyrics_file_when_nothing_is_embedded() {
+    let temp = TempDir::new();
+    let word = file(&temp, "word.flac");
+    std::fs::write(temp.path().join("word.lrc"), word_lrc(0)).unwrap();
+    let plain = file(&temp, "plain.flac");
+    let instrumental = file(&temp, "instrumental.flac");
+    std::fs::write(temp.path().join("instrumental.lrc"), "纯音乐，请欣赏").unwrap();
+    let tags = StubTags::with(info_with(None));
+    let manager = plain_manager(&tags);
+    let (_, sink) = kind_recorder();
+
+    let scan = manager
+        .scan_lyrics_kinds(request(&[word, plain, instrumental]), sink)
+        .await
+        .unwrap();
+
+    let kinds: Vec<_> = scan.entries.iter().map(|entry| entry.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![Some("word"), Some("none"), Some("instrumental")]
+    );
+}
+
+#[tokio::test]
+async fn scan_reuses_a_fresh_catalog_entry_without_reclassifying() {
+    let temp = TempDir::new();
+    let path = file(&temp, "a.mp3");
+    let tags = StubTags::with(info_with(Some(&line_lrc())));
+    let catalog = Arc::new(LyricsCatalog::open(&temp.path().join("kinds.sqlite")).unwrap());
+    let manager = plain_manager(&tags).with_catalog(Some(Arc::clone(&catalog)));
+
+    let (_, sink) = kind_recorder();
+    let first = manager
+        .scan_lyrics_kinds(request(std::slice::from_ref(&path)), sink)
+        .await
+        .unwrap();
+    assert_eq!(first.entries[0].kind, Some("line"));
+
+    // 识别结果写进了索引。
+    let key = path.to_string_lossy().to_lowercase();
+    let stamp = FileStamp::of(&std::fs::metadata(&path).unwrap()).unwrap();
+    let stored = catalog.get_many(std::slice::from_ref(&key)).unwrap();
+    assert_eq!(
+        stored.get(&key).map(|(_, kind)| *kind),
+        Some(LyricsKind::Line)
+    );
+
+    // 文件没变，索引里的结论（即使和重新识别会得到的不同）优先：这就是缓存命中的证据。
+    catalog.upsert(&[(key, stamp, LyricsKind::Word)]).unwrap();
+    let (_, sink) = kind_recorder();
+    let second = manager
+        .scan_lyrics_kinds(request(&[path]), sink)
+        .await
+        .unwrap();
+    assert_eq!(second.entries[0].kind, Some("word"));
+}
+
+#[tokio::test]
+async fn an_empty_scan_request_is_rejected() {
+    let tags = StubTags::with(info_with(None));
+    let manager = plain_manager(&tags);
+    let (_, sink) = kind_recorder();
+    let error = manager
+        .scan_lyrics_kinds(request(&[]), sink)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, "noFiles");
 }

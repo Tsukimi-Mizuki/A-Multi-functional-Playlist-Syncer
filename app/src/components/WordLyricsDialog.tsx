@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useRef, type CSSProperties, type KeyboardEvent, type MouseEvent } from 'react'
 import { errorMessage, pickMusicFolder } from '../api/editor'
+import { lyricsKindLabel, type LocalLyricsKind } from '../api/library'
 import type { BatchFile } from '../api/online'
 import { useVirtualRows } from '../lib/virtual'
 import { pathKey, type RowMark } from '../state/useBatchTags'
@@ -11,12 +12,19 @@ import Modal from './Modal'
 /** 表头高度（px）：表头粘在滚动区顶部，键盘移动时要把它让出来；与样式里的 `--batch-head-height` 一致。 */
 const HEAD_HEIGHT = 30
 
-const COLUMNS = ['文件名', '状态', '所在目录'] as const
-/** 只有三列，按比例占满列表宽度（不用横向滚动）；列表样式与批量修改标签共用。 */
+const COLUMNS = ['文件名', '状态', '歌词类型', '所在目录'] as const
+/** 四列按比例占满列表宽度（不用横向滚动）；列表样式与批量修改标签共用。 */
 const TABLE_STYLE = {
-  '--batch-columns': 'minmax(180px, 1.3fr) minmax(200px, 1.5fr) minmax(140px, 1fr)',
+  '--batch-columns': 'minmax(170px, 1.3fr) minmax(190px, 1.5fr) minmax(96px, 0.7fr) minmax(140px, 1fr)',
   '--batch-width': '100%',
 } as CSSProperties
+
+/** 类型单元格的文字与悬停说明；还在识别是 `undefined`，读不出来是 `null`。 */
+function kindText(kind: LocalLyricsKind | null | undefined): string {
+  if (kind === undefined) return '识别中…'
+  if (kind === null) return '读取失败'
+  return lyricsKindLabel(kind)
+}
 
 /** 文件所在的目录（去掉文件名）。 */
 function directoryOf(path: string): string {
@@ -26,6 +34,7 @@ function directoryOf(path: string): string {
 
 interface SongRowProps {
   file: BatchFile
+  kind: LocalLyricsKind | null | undefined
   mark: RowMark | undefined
   index: number
   selected: boolean
@@ -33,7 +42,7 @@ interface SongRowProps {
   onSelect: (index: number, event: MouseEvent) => void
 }
 
-const SongRow = memo(function SongRow({ file, mark, index, selected, focused, onSelect }: SongRowProps) {
+const SongRow = memo(function SongRow({ file, kind, mark, index, selected, focused, onSelect }: SongRowProps) {
   const className = ['batch-row', selected ? 'batch-row-selected' : '', focused ? 'batch-row-focused' : '']
     .filter((name) => name !== '')
     .join(' ')
@@ -63,6 +72,14 @@ const SongRow = memo(function SongRow({ file, mark, index, selected, focused, on
       >
         {mark?.text ?? ''}
       </span>
+      <span
+        className="batch-cell batch-cell-kind"
+        role="gridcell"
+        title={kind === undefined ? '正在识别这首歌的歌词类型' : kind === null ? '读不出这个文件的标签与歌词' : `现有的歌词类型：${kindText(kind)}`}
+        aria-label={`${file.name} 的歌词类型：${kindText(kind)}`}
+      >
+        {kindText(kind)}
+      </span>
       <span className="batch-cell" role="gridcell" title={directory}>
         {directory}
       </span>
@@ -72,7 +89,7 @@ const SongRow = memo(function SongRow({ file, mark, index, selected, focused, on
 
 /** 歌曲列表：固定行高虚拟滚动；单击 / Ctrl / Shift / Ctrl+A / 方向键选歌。 */
 function SongTable({ words }: { words: WordLyrics }) {
-  const { files, marks, selected, cursor, select, move, selectAll } = words
+  const { visibleFiles: files, kinds, marks, selected, cursor, select, move, selectAll } = words
   const { scrollerRef, onScroll, range, totalHeight } = useVirtualRows(files.length, BATCH_ROW_HEIGHT)
   const visible = files.slice(range.start, range.end)
 
@@ -133,7 +150,13 @@ function SongTable({ words }: { words: WordLyrics }) {
           </span>
         ))}
       </div>
-      {files.length === 0 && <p className="batch-empty">还没有歌曲。选择音乐目录，或把音频文件、文件夹拖进窗口。</p>}
+      {files.length === 0 && (
+        <p className="batch-empty">
+          {words.files.length === 0
+            ? '还没有歌曲。选择音乐目录，或把音频文件、文件夹拖进窗口。'
+            : '当前勾选的歌词类型没有歌曲，勾选其他类型试试。'}
+        </p>
+      )}
       <div className="batch-spacer" role="rowgroup" style={{ height: totalHeight }}>
         {visible.map((file, offset) => {
           const index = range.start + offset
@@ -142,6 +165,7 @@ function SongTable({ words }: { words: WordLyrics }) {
             <SongRow
               key={key}
               file={file}
+              kind={kinds.get(key)}
               mark={marks.get(key)}
               index={index}
               selected={selected.has(key)}
@@ -170,7 +194,7 @@ interface WordLyricsDialogProps {
  */
 export default function WordLyricsDialog({ initialFolder, drop = null, onClose }: WordLyricsDialogProps) {
   const words = useWordLyrics(initialFolder, null)
-  const { files, selected, phase, working, pending, scan, loadDropped, leaveDropped, report } = words
+  const { files, visibleFiles, selected, phase, working, pending, scan, loadDropped, leaveDropped, report } = words
   const locked = working || phase === 'scanning'
 
   const browse = useCallback(() => {
@@ -200,7 +224,10 @@ export default function WordLyricsDialog({ initialFolder, drop = null, onClose }
   const targetCount = words.targets.length
   const canStart = phase === 'idle' && targetCount > 0
   const percent = words.progress && words.progress.total > 0 ? (words.progress.done * 100) / words.progress.total : 0
-  const countText = files.length === 0 ? '没有歌曲' : `已选 ${selected.size} / 共 ${files.length} 首`
+  const countText =
+    files.length === 0
+      ? '没有歌曲'
+      : `已选 ${selected.size} / 显示 ${visibleFiles.length} 首（共 ${files.length} 首）· 处理 ${targetCount} 首`
 
   return (
     <>
@@ -240,7 +267,7 @@ export default function WordLyricsDialog({ initialFolder, drop = null, onClose }
                 disabled={!canStart}
                 onClick={() => void words.preview()}
               >
-                {selected.size > 0 ? `检查并转换（选中的 ${targetCount} 首）` : `检查并转换（全部 ${targetCount} 首）`}
+                {selected.size > 0 ? `检查并转换（选中的 ${targetCount} 首）` : `检查并转换（显示的全部 ${targetCount} 首）`}
               </button>
             )}
             <button type="button" className="btn" aria-label="关闭歌词转逐字窗口" onClick={requestClose}>
@@ -314,9 +341,33 @@ export default function WordLyricsDialog({ initialFolder, drop = null, onClose }
             )}
           </div>
 
+          <div className="word-kind-filters" role="group" aria-label="按歌词类型显示与转换歌曲">
+            {words.KIND_FILTERS.map((kind) => (
+              <label className="ncm-check" key={kind}>
+                <input
+                  type="checkbox"
+                  aria-label={`只显示并转换${lyricsKindLabel(kind)}`}
+                  checked={words.kindFilter.has(kind)}
+                  disabled={locked}
+                  onChange={() => words.toggleKind(kind)}
+                />
+                <span>
+                  {lyricsKindLabel(kind)}（{words.kindCounts[kind]}）
+                </span>
+              </label>
+            ))}
+            <span className="word-kind-progress" role="status" aria-live="polite">
+              {words.classifying
+                ? `正在识别歌词类型 ${words.classifying.done}/${words.classifying.total}`
+                : words.kindCounts.unknown > 0
+                  ? `有 ${words.kindCounts.unknown} 首的类型还没识别出来`
+                  : ''}
+            </span>
+          </div>
+
           <p className="word-note" aria-label="歌词转逐字说明">
-            把现有的逐行歌词换成逐字歌词：先联网检查哪些能换（不改文件），确认后才写入。已经是逐字的、没有歌词的不动；原有的译文会保留；同名
-            .lrc 改写前会备份到 _backup 文件夹。
+            先联网检查哪些能换（不改文件），确认后才写入。只处理上面勾选类型的歌；同名 .lrc 改写前会备份到
+            _backup 文件夹。
             {selected.size > 0 && (
               <button
                 type="button"

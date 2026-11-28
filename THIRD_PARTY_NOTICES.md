@@ -25,6 +25,8 @@
 | flate2 | 1.1.10 | MIT OR Apache-2.0 | QRC / KRC 的 zlib 解压（纯 Rust 后端 miniz_oxide） |
 | regex | 1.13.1 | MIT OR Apache-2.0 | LRC / QRC / KRC 解析 |
 | lofty | 0.25.5 | MIT OR Apache-2.0 | 音频标签、封面、歌词读写 |
+| rusqlite | 0.43.0 | MIT | 歌词类型索引（SQLite） |
+| libsqlite3-sys | 0.40.0 | MIT | `rusqlite` 的 bundled SQLite 绑定；随构建编译的 SQLite 本体是 Public Domain |
 | icu_normalizer / icu_properties | 2.4.0 | Unicode-3.0 | NFKC 归一化与 Unicode 字符类别（ICU4X，按 .NET 语义匹配歌曲） |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 | DPAPI 登录态加密、已知文件夹、进程令牌查询 |
 

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::lyrics::LyricsKind;
 use crate::ncm::NcmMetadata;
 
 /// 扫描到的一个本地音频文件（对应 C# `LocalTrack`）。
@@ -33,6 +34,8 @@ pub struct LocalTrack {
     pub has_cover: bool,
     /// 标题是从文件名推断的（标签里没有标题）。只用于界面把这类匹配标成「文件名匹配」，不参与评分。
     pub title_from_file_name: bool,
+    /// 本地歌词的类型（内嵌歌词优先，没有就看旁边同名的 .lrc）；未解密的 NCM 读不出歌词为 None。
+    pub lyrics_kind: Option<LyricsKind>,
 }
 
 /// 扫描进度（对应 C# `LibraryScanProgress`）。

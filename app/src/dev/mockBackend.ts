@@ -273,7 +273,7 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 /** 假的本地匹配：按歌曲 ID 决定状态与匹配方式（4/10 需下载，1/10 NCM，其余已存在）。 */
 function mockLocalMatch(song: Song): LocalMatch {
   const slot = song.id % 10
-  const base = { songId: song.id, localTitle: null, localArtist: null }
+  const base = { songId: song.id, localTitle: null, localArtist: null, localLyricsKind: null }
   if (slot < 4) {
     return { ...base, availability: 'missing', method: 'none', confidence: 0, path: null, fileName: null, format: null }
   }
@@ -290,6 +290,8 @@ function mockLocalMatch(song: Song): LocalMatch {
     format: ncm ? 'ncm' : kind === 0 ? 'flac' : 'mp3',
     localTitle: song.name,
     localArtist: song.artists.map((artist) => artist.name).join('/') || null,
+    // 已存在的文件给三种歌词类型与「纯音乐」，NCM 读不出歌词所以为 null。
+    localLyricsKind: ncm ? null : kind === 0 ? 'word' : kind === 1 ? 'line' : 'instrumental',
   }
 }
 
@@ -1485,6 +1487,21 @@ export function installMockBackend(scenario: string | null): void {
             cancelled: batchState.cancelled,
             results,
           }
+        }
+        case 'scan_lyrics_kinds': {
+          // 本地歌词类型识别：按文件在清单里的位置轮流给出各种类型，并逐个发进度。
+          const paths = (args.request as { files: string[] }).files ?? []
+          const cycle = ['line', 'word', 'line', 'instrumental', 'untimed', 'none', 'line', 'word']
+          const step = scenario === 'batchbig' ? 10 : 120
+          await sleep(step)
+          const entries = paths.map((path, index) => ({
+            filePath: path,
+            kind: path.includes('读取失败') ? null : cycle[index % cycle.length],
+          }))
+          for (let index = 0; index < entries.length; index += 1) {
+            await emit('lyrics:kinds:progress', { completed: index + 1, total: entries.length })
+          }
+          return { total: entries.length, entries }
         }
         case 'batch_cancel':
           batchState.cancelled = batchState.running

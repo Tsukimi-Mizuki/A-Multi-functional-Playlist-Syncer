@@ -107,6 +107,21 @@ pnpm build           # 只构建前端（tsc + vite）
 | 11 | 设置与外观 | 液态玻璃视觉体系、设置面板（外观 / 下载 / 本地曲库 / 在线匹配 / 关于）、窗口材质与主题实时预览、统一动效 | 完成 |
 | 12 | CI 打包、文档、删除 C# | NSIS 安装包 + 便携版 zip、`build.ps1` 重写、`ci.yml` / `main.yml`、`scripts/resolve-version.ps1`、文档全部改写、`main` 上删除 C# 代码 | 完成（见「模块 12 实现记录」） |
 
+## 歌词类型索引（2026-11-28）实现记录
+
+- 内容：歌词转逐字窗口先识别每首歌现有的歌词类型，并按用户勾选的类型转换。新增 `lyrics::kind`（`LyricsKind` / `classify`，与主界面本地状态的判断共用）、`lyrics::catalog`（SQLite 缓存，数据目录 `lyrics-index.sqlite`）、`BatchManager::scan_lyrics_kinds`、命令 `scan_lyrics_kinds`、事件 `lyrics:kinds:progress`；`library` 扫描时同时记下本地歌词类型。
+- 设计：类型判断是纯本地逻辑，不联网。缓存键是路径 + 修改时间 + 大小，文件被改写后自动重新识别，不需要手动清索引；转换成功的那几首由前端再调一次识别。索引打不开（被占用、磁盘只读）只在运行日志里提示，本次识别结果不落盘，界面照常显示。
+- 已知限制：没有「重建索引」入口，删掉 `lyrics-index.sqlite` 即等于清空缓存；不解析未解密的 NCM；纯音乐只认「每个非空正文行都含标记」的写法。
+
+### 新增依赖
+
+- `rusqlite = { version = "0.43.0", features = ["bundled"] }`（MIT）：歌词类型索引。`bundled` 随构建编译 SQLite 本体（Public Domain），不依赖系统里的 sqlite3；传递依赖新增 `libsqlite3-sys` 0.40.0（MIT），以及 `hashlink`、`fallible-iterator`、`fallible-streaming-iterator`、`rsqlite-vfs`、`sqlite-wasm-rs`。前端没有新增依赖。许可证已记入 `THIRD_PARTY_NOTICES.md`。
+
+### 验证
+
+- 单测：`lyrics::kind` 9、`lyrics::catalog` 6、`lyrics::batch::wordify` 4；`cargo test --workspace --locked` 1198 个全过，`cargo fmt --check` 与 `cargo clippy --workspace --all-targets --locked -- -D warnings` 干净。
+- 界面：`WordLyricsDialog` 的类型列与「歌词类型」复选框、`useWordLyrics` 的识别与过滤已在 2026-11-28 实机验证：真实曲库 1223 个文件，默认只勾逐行时列表 337 行、再勾逐字变 1078 行，按钮文案与已选计数同步。
+
 ## 待修问题
 
 以下问题已确认、暂不处理；**用户决定等全部模块完成后再统一修复**，不要在中途模块里顺手改。
@@ -573,7 +588,7 @@ pnpm build           # 只构建前端（tsc + vite）
 | `library::matcher` | `SongMatcher.cs`、`ISongMatcher.cs` | **与 C# 一致的算法**：第一阶段网易云 ID 精确匹配（本地文件同 ID 重复时只认第一个；ID 小于等于 0 不参与；被占用的本地文件不再给别的歌）→ 第二阶段所有候选放进优先队列（分数高优先，同分歌曲下标小优先，再同分本地下标小优先），被占用的候选重新找下一个最优 → 每首本地文件最多匹配一首歌。综合分 = 标题 0.55 + 歌手 0.30 + 时长 0.15，**阈值固定 0.72**（与设置里的「在线匹配度阈值」无关），时长容差 12 秒线性衰减，歌手 / 时长缺失给中性 0.5，标题取歌名与别名里最高的相似度；相似度是相等 → 1、包含 → 0.85 + 0.15 × 长度比、其余字符二元组 Dice。返回值用下标指回输入（`SongMatch { song_index, local_index, method, confidence, availability }`），`LocalAvailability` 为 `Missing / Available / EncryptedNcm`。 |
 | `library::text` | `SongMatcher` 里的 `NormalizeForMatch` / `SplitArtistTokens` / `Similarity` | 归一化 = NFKC → 去括号及括号内内容（`( [ { 【 「 『 《 〈 〔 （`，嵌套按深度计）→ 去空白 / 控制字符 / 标点 / 符号 → 小写。**按 UTF-16 码元复现 .NET 的语义**：.NET 按码元判定类别，补充平面字符（emoji 等）的两个代理码元既不是标点也不是符号，所以 C# 会**保留** emoji、不会给它们转小写；这里同样用 `Vec<u16>` 表示归一化文本，长度、包含关系、二元组都按码元算。NFKC 与通用类别用 ICU4X 的内置数据（`icu_normalizer` / `icu_properties`，Tauri 的 `url` 依赖本来就在用；`icu_normalizer` 关掉了默认特性以免多拉 `utf16_iter` / `write16`，Cargo.lock 没有新增 crate）。 |
 | `library::manager` | `MainWindowViewModel` 里的 `_localTracks`、`TryScanLibraryInternalAsync`、`RebuildRows` | `LibraryManager`：内存里缓存最近一次扫描结果（对应 C# 的 `_localTracks`，不落盘；曲库目录文本变了缓存自动作废）与最近 6 个歌单的曲目；**同一时间只跑一个扫描**，后来的请求排队，轮到时直接复用刚出炉的结果；`scan`（强制重扫）、`match_playlist(歌单 ID, never | ifNeeded)`、`cancel`；进度节流（每 80 毫秒一条，最后一条必发）；写运行日志（`开始扫描本地曲库：…`、`本地曲库扫描完成：N 个文件（其中 NCM M 个）`、`本地对比：已存在 x，NCM 待解密 y，需下载 z`、目录不存在 / 已取消的警告，措辞同 C#）。 |
-| `library::view` | — | 给界面的 camelCase DTO：`LocalMatchView`（`availability`: available / ncm / missing，`method`: none / neteaseId / metadata / fileName，分数、文件路径与文件名、格式、本地标题 / 歌手）、`MatchStats`、`MatchOutcomeView`（含 `scanned`：曲库是否扫描过）、`LibraryCommandError { kind: directoryMissing | cancelled | playlistNotLoaded | failed, message }`。歌单里同一首歌出现多次时，每一行沿用**第一次出现**那一行的匹配结果（与 C# 的 `matches.TryAdd` 一致：本地有这首歌，重复的行也应显示「已存在」）；统计按歌单行数算。 |
+| `library::view` | — | 给界面的 camelCase DTO：`LocalMatchView`（`availability`: available / ncm / missing，`method`: none / neteaseId / metadata / fileName，分数、文件路径与文件名、格式、本地标题 / 歌手、`localLyricsKind`: none / untimed / line / word / instrumental——2026-11-28 新增，未匹配或未解密的 NCM 为 null）、`MatchStats`、`MatchOutcomeView`（含 `scanned`：曲库是否扫描过）、`LibraryCommandError { kind: directoryMissing | cancelled | playlistNotLoaded | failed, message }`。歌单里同一首歌出现多次时，每一行沿用**第一次出现**那一行的匹配结果（与 C# 的 `matches.TryAdd` 一致：本地有这首歌，重复的行也应显示「已存在」）；统计按歌单行数算。 |
 
 ### 与 C# 行为的差异（有意为之）
 

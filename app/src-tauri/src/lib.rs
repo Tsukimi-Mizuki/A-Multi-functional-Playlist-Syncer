@@ -32,11 +32,12 @@ use lp_core::library::{
 use lp_core::logs::{LogEntry, LogHub};
 use lp_core::lyrics::batch::{
     BatchEnricher, BatchJobError, BatchLyricsService, BatchManager, BatchProgressView,
-    BatchRequest, BatchScanView, BatchSummaryView, SettingsProvider, WordLyricsProgressView,
-    WordLyricsRequest, WordLyricsSummaryView,
+    BatchRequest, BatchScanView, BatchSummaryView, LyricsKindProgressView, LyricsKindScanView,
+    SettingsProvider, WordLyricsProgressView, WordLyricsRequest, WordLyricsSummaryView,
 };
 use lp_core::lyrics::{
-    LyricsError, LyricsLookup, LyricsMode, LyricsPreview, LyricsPreviewOptions, LyricsService,
+    LyricsCatalog, LyricsError, LyricsLookup, LyricsMode, LyricsPreview, LyricsPreviewOptions,
+    LyricsService,
 };
 use lp_core::models::{AudioQuality, LyricsSourceKind, ThemeMode, WindowMaterial};
 use lp_core::ncm::FileNcmDecoder;
@@ -85,6 +86,8 @@ const EVENT_DOWNLOAD_PROGRESS: &str = "download:progress";
 const EVENT_BATCH_PROGRESS: &str = "batch:progress";
 /// 「歌词转逐字」逐个文件的进度（预览与转换共用）。
 const EVENT_WORD_LYRICS_PROGRESS: &str = "wordlyrics:progress";
+/// 本地歌词类型识别的进度（「歌词转逐字」窗口列出歌曲后批量识别）。
+const EVENT_LYRICS_KINDS_PROGRESS: &str = "lyrics:kinds:progress";
 
 /// 返回给前端的应用信息（camelCase）。
 #[derive(Debug, Serialize)]
@@ -238,10 +241,18 @@ impl AppState {
             fallback_sources,
             Arc::clone(&settings_provider),
         ));
-        let batch = Arc::new(BatchManager::new(
-            Arc::clone(&batch_service),
-            Arc::clone(&logs),
-        ));
+        // 歌词类型索引（SQLite，在数据目录里）：识别过的文件按路径 + 修改时间 + 大小缓存，
+        // 打不开就退化为每次重新识别，不影响功能。
+        let catalog = match LyricsCatalog::open(&paths.lyrics_index_file()) {
+            Ok(catalog) => Some(Arc::new(catalog)),
+            Err(error) => {
+                logs.warning(format!("无法打开歌词类型索引，本次不记住识别结果：{error}"));
+                None
+            }
+        };
+        let batch = Arc::new(
+            BatchManager::new(Arc::clone(&batch_service), Arc::clone(&logs)).with_catalog(catalog),
+        );
         // 下载、同步与 NCM 解密成功后的在线补全：标签与封面网易云优先，歌词 QQ 逐字优先。
         let enricher: Arc<dyn OnlineEnricher> =
             Arc::new(BatchEnricher::new(batch_service, settings_provider));
@@ -1318,6 +1329,22 @@ async fn word_lyrics_apply(
     batch.word_apply(request, sink).await
 }
 
+/// 识别本地歌词类型：逐个文件读内嵌歌词（没有再看旁边同名的 `.lrc`），把结论记进数据目录下的 SQLite 索引；
+/// 文件没改过就直接用上次的结论。只读文件，不联网、不写音频。逐文件发 `lyrics:kinds:progress` 事件；
+/// 读不出来的文件 `kind` 为 `null`。
+#[tauri::command]
+async fn scan_lyrics_kinds(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: WordLyricsRequest,
+) -> Result<LyricsKindScanView, BatchJobError> {
+    let batch = Arc::clone(&state.batch);
+    let sink = Arc::new(move |progress: LyricsKindProgressView| {
+        let _ = app.emit(EVENT_LYRICS_KINDS_PROGRESS, progress);
+    });
+    batch.scan_lyrics_kinds(request, sink).await
+}
+
 /// 编辑器打开时需要恢复的内容：上次的搜索来源与歌词格式、匹配度阈值、是否管理员运行（拖放会被系统阻断）、受支持的扩展名。
 #[tauri::command]
 fn editor_get_state(state: State<'_, AppState>) -> EditorStateView {
@@ -1650,6 +1677,7 @@ pub fn run() {
             batch_cancel,
             word_lyrics_preview,
             word_lyrics_apply,
+            scan_lyrics_kinds,
             editor_get_state,
             editor_remember_options,
             resolve_drop,
@@ -2265,6 +2293,8 @@ mod tests {
         assert!(batch.fetch_lyrics && batch.overwrite_existing && batch.prefer_word_lyrics);
         // 歌词转逐字：预览与转换的请求都只有文件清单。
         assert_eq!(EVENT_WORD_LYRICS_PROGRESS, "wordlyrics:progress");
+        // 本地歌词类型识别：同一个请求结构（只有文件清单），进度事件名也固化下来。
+        assert_eq!(EVENT_LYRICS_KINDS_PROGRESS, "lyrics:kinds:progress");
         let word: WordLyricsRequest =
             serde_json::from_value(serde_json::json!({ "files": [r"D:.mp3", r"D:.flac"] }))
                 .unwrap();

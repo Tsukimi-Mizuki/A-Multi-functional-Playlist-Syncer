@@ -17,7 +17,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use regex::Regex;
 
 use super::track::{LibraryError, LibraryScanProgress, LocalTrack, ScanOutcome};
+use crate::lyrics::kind::classify;
 use crate::ncm::{NcmDecoder, NcmMetadata};
+use crate::tags::sidecar::read_sidecar_lyrics;
 use crate::tags::{AudioTagInfo, AudioTagService};
 use crate::utilities::CancelToken;
 
@@ -218,6 +220,8 @@ impl LocalLibraryService {
             // NCM 封面在加密音频段内，仅读头信息不进行解密，因此扫描阶段未知。
             has_cover: false,
             title_from_file_name,
+            // 未解密的 NCM 里读不出歌词（歌词在加密音频段的标签数据里），扫描阶段不知道类型。
+            lyrics_kind: None,
         }
     }
 
@@ -228,6 +232,13 @@ impl LocalLibraryService {
         let fallback = parse_file_name(file);
         let tag_title = info.as_ref().and_then(|i| non_blank(i.title.as_deref()));
         let title_from_file_name = tag_title.is_none() && fallback.title.is_some();
+        // 歌词在扫描时本来就读到了（内嵌歌词，或旁边同名的 .lrc），顺手判断类型给界面显示。
+        let lyrics_kind = {
+            let embedded = info.as_ref().and_then(|i| non_blank(i.lyrics.as_deref()));
+            let sidecar = read_sidecar_lyrics(file)
+                .and_then(|sidecar| non_blank(Some(sidecar.text.as_str())));
+            classify(embedded.or(sidecar).as_deref())
+        };
         LocalTrack {
             path: file.to_path_buf(),
             title: tag_title
@@ -257,6 +268,7 @@ impl LocalLibraryService {
                 .filter(|id| *id > 0),
             has_cover: info.as_ref().is_some_and(|i| i.has_cover),
             title_from_file_name,
+            lyrics_kind: Some(lyrics_kind),
         }
     }
 }

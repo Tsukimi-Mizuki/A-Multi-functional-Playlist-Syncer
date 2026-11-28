@@ -494,3 +494,25 @@
   cursor: default;
   text-decoration: none;
 }
+
+/* 「歌词类型」那一行复选框：按识别出来的类型挑要处理的歌。 */
+.word-kind-filters {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+}
+
+.word-kind-progress {
+  color: var(--text-secondary);
+  font-size: 12px;
+  min-height: 1em;
+}
+
+/* 列表里的「歌词类型」列比其他列窄，长文案不外溢。 */
+.batch-cell-kind {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

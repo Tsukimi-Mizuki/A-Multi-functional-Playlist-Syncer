@@ -7,6 +7,9 @@ export type LocalAvailability = 'available' | 'ncm' | 'missing'
 /** 匹配方式：`neteaseId` 标签 ID / `metadata` 标题歌手时长评分 / `fileName` 标题取自文件名 / `none` 未匹配。 */
 export type MatchMethod = 'none' | 'neteaseId' | 'metadata' | 'fileName'
 
+/** 本地歌词类型：`none` 没有歌词 / `untimed` 没有时间轴 / `line` 逐行 / `word` 逐字 / `instrumental` 纯音乐。 */
+export type LocalLyricsKind = 'none' | 'untimed' | 'line' | 'word' | 'instrumental'
+
 /** 与 Rust 端 `LocalMatchView`（camelCase）一一对应：一首歌单歌曲的本地匹配结果。 */
 export interface LocalMatch {
   songId: number
@@ -20,6 +23,8 @@ export interface LocalMatch {
   format: string | null
   localTitle: string | null
   localArtist: string | null
+  /** 本地文件的歌词类型；未匹配到本地文件、或文件是未解密的 NCM 时为 null。 */
+  localLyricsKind: LocalLyricsKind | null
 }
 
 /** 对比统计（按歌单行数算，重复的歌曲各算一行）。 */
@@ -127,6 +132,22 @@ export function methodLabel(method: MatchMethod): string {
       return '文件名匹配'
     default:
       return '已匹配'
+  }
+}
+
+/** 本地歌词类型的中文名。 */
+export function lyricsKindLabel(kind: LocalLyricsKind): string {
+  switch (kind) {
+    case 'word':
+      return '逐字歌词'
+    case 'line':
+      return '逐行歌词'
+    case 'instrumental':
+      return '纯音乐'
+    case 'untimed':
+      return '无时间轴'
+    default:
+      return '无歌词'
   }
 }
 

@@ -530,8 +530,20 @@
 }
 
 .song-local {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
   color: var(--text-tertiary);
   font-size: 12px;
+}
+
+/* 本地歌词的类型（逐字 / 逐行 / 纯音乐…）：放在状态徽标下面，比徽标淡一点。 */
+.local-lyrics {
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  line-height: 12px;
+  white-space: nowrap;
 }
 
 /* 本地状态徽标：颜色沿用主题变量（成功 / 警告 / 危险），底色是同色的淡化版，深浅色主题都清晰。 */

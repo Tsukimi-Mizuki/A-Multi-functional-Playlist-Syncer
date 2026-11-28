@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { errorMessage } from '../api/editor'
+import type { LocalLyricsKind } from '../api/library'
 import {
   batchCancel,
   batchScan,
+  onLyricsKindProgress,
   onWordLyricsProgress,
+  scanLyricsKinds,
   wordLyricsApply,
   wordLyricsPreview,
   type BatchFile,
+  type LyricsKindProgress,
   type WordLyricsProgress,
   type WordLyricsResult,
   type WordLyricsSummary,
@@ -53,8 +57,17 @@ export function wordSummaryText(summary: WordLyricsSummary): string {
 const IDLE_STATUS = '选择音乐目录，或把音频文件、文件夹拖进窗口。'
 
 function readyStatus(count: number): string {
-  return `共 ${count} 首。可以先选中要处理的歌曲（不选就是全部），再点「检查并转换」。`
+  return `共 ${count} 首。正在识别歌词类型…`
 }
+
+function classifiedStatus(count: number): string {
+  return `共 ${count} 首。只列出并处理勾选类型的歌；可以单击 / Ctrl / Shift 选歌，不选就是全部。`
+}
+
+/** 类型筛选的备选顺序：从最常处理到最不需要。 */
+const KIND_FILTERS: LocalLyricsKind[] = ['line', 'word', 'instrumental', 'untimed', 'none']
+
+const DEFAULT_KINDS: Set<LocalLyricsKind> = new Set<LocalLyricsKind>(['line'])
 
 /**
  * 「歌词转逐字」窗口的全部状态与操作：歌曲列表（扫描目录 / 拖入的文件）、选中的歌，以及两步走的转换——
@@ -76,12 +89,26 @@ export function useWordLyrics(initialFolder: string, initialFiles: BatchFile[] |
   const [status, setStatus] = useState(initialFiles && initialFiles.length > 0 ? readyStatus(initialFiles.length) : IDLE_STATUS)
   const [problem, setProblem] = useState(false)
   const [pending, setPending] = useState<WordLyricsPending | null>(null)
+  // 每首歌现有的歌词类型（`undefined` 还在识别，`null` 读不出来）；键是 pathKey。
+  const [kinds, setKinds] = useState<Map<string, LocalLyricsKind | null>>(new Map())
+  // 只处理哪些类型的歌；默认只勾逐行（要换的本来就是逐行）。
+  const [kindFilter, setKindFilter] = useState<Set<LocalLyricsKind>>(() => new Set(DEFAULT_KINDS))
+  const [classifying, setClassifying] = useState<{ done: number; total: number } | null>(null)
 
   // 清单每换一次加一：还在路上的扫描 / 任务发现对不上就作废。
   const listToken = useRef(0)
-  const stateRef = useRef({ phase, files, selected, cursor, pending })
+  const visibleFiles = useMemo(
+    () =>
+      files.filter((file) => {
+        const kind = kinds.get(pathKey(file.path))
+        return kind !== undefined && kind !== null && kindFilter.has(kind)
+      }),
+    [files, kinds, kindFilter],
+  )
+
+  const stateRef = useRef({ phase, files, visibleFiles, selected, cursor, pending, kinds, kindFilter })
   useEffect(() => {
-    stateRef.current = { phase, files, selected, cursor, pending }
+    stateRef.current = { phase, files, visibleFiles, selected, cursor, pending, kinds, kindFilter }
   })
 
   const report = useCallback((text: string, isProblem = false) => {
@@ -96,6 +123,39 @@ export function useWordLyrics(initialFolder: string, initialFiles: BatchFile[] |
     return now === 'checking' || now === 'writing' || waiting !== null
   }, [])
 
+  /**
+   * 识别这些文件的歌词类型，记进索引并更新列表；`quiet` 时不动底栏的状态文字（转换后刷新用）。
+   * 清单已经换掉（token 对不上）就丢弃结果。
+   */
+  const classifyPaths = useCallback(
+    async (paths: string[], token: number, quiet = false) => {
+      if (paths.length === 0) return
+      setClassifying({ done: 0, total: paths.length })
+      let unlisten: (() => void) | undefined
+      try {
+        unlisten = await onLyricsKindProgress((event: LyricsKindProgress) => {
+          if (token === listToken.current) setClassifying({ done: event.completed, total: event.total })
+        })
+        const result = await scanLyricsKinds(paths)
+        if (token !== listToken.current) return
+        setKinds((previous) => {
+          const next = new Map(previous)
+          for (const entry of result.entries) next.set(pathKey(entry.filePath), entry.kind)
+          return next
+        })
+        if (!quiet) report(classifiedStatus(result.total))
+      } catch (error) {
+        if (token === listToken.current) {
+          report(`识别歌词类型失败：${errorMessage(error, '可以继续手动选择后转换')}`, true)
+        }
+      } finally {
+        unlisten?.()
+        if (token === listToken.current) setClassifying(null)
+      }
+    },
+    [report],
+  )
+
   // ───────────────────────────── 列表 ─────────────────────────────
 
   const replaceList = useCallback(
@@ -107,9 +167,15 @@ export function useWordLyrics(initialFolder: string, initialFiles: BatchFile[] |
       setCursor({ anchor: -1, focus: -1 })
       setPhase('idle')
       setProgress(null)
+      setKinds(new Map())
+      setClassifying(null)
       report(next.length > 0 ? readyStatus(next.length) : IDLE_STATUS)
+      void classifyPaths(
+        next.map((file) => file.path),
+        listToken.current,
+      )
     },
-    [report],
+    [classifyPaths, report],
   )
 
   /** 扫描目录并列出其中的音频。`quiet`：打开窗口时自动扫描曲库目录，目录不存在就当作还没选，不报错。 */
@@ -173,7 +239,7 @@ export function useWordLyrics(initialFolder: string, initialFiles: BatchFile[] |
   // ───────────────────────────── 选择 ─────────────────────────────
 
   const rangeKeys = useCallback((from: number, to: number) => {
-    const list = stateRef.current.files
+    const list = stateRef.current.visibleFiles
     const keys = new Set<string>()
     for (let index = Math.min(from, to); index <= Math.max(from, to); index += 1) {
       const file = list[index]
@@ -186,7 +252,7 @@ export function useWordLyrics(initialFolder: string, initialFiles: BatchFile[] |
   const select = useCallback(
     (index: number, shift: boolean, additive: boolean) => {
       if (isBusy()) return
-      const { files: list, selected: current, cursor: at } = stateRef.current
+      const { visibleFiles: list, selected: current, cursor: at } = stateRef.current
       const file = list[index]
       if (!file) return
       const key = pathKey(file.path)
@@ -222,7 +288,7 @@ export function useWordLyrics(initialFolder: string, initialFiles: BatchFile[] |
 
   const selectAll = useCallback(() => {
     if (isBusy()) return
-    const { files: list, cursor: at } = stateRef.current
+    const { visibleFiles: list, cursor: at } = stateRef.current
     if (list.length === 0) return
     setSelected(rangeKeys(0, list.length - 1))
     setCursor({ anchor: 0, focus: at.focus >= 0 ? at.focus : 0 })
@@ -233,11 +299,35 @@ export function useWordLyrics(initialFolder: string, initialFiles: BatchFile[] |
     setSelected(new Set())
   }, [isBusy])
 
-  /** 要处理的歌：选中的那些；一首都没选就是整个清单。 */
+  /** 要处理的歌：选中的那些（一首都没选就是列表里显示的全部）。列表本身已经按勾选的类型筛过。 */
   const targets = useMemo(
-    () => (selected.size > 0 ? files.filter((file) => selected.has(pathKey(file.path))) : files),
-    [files, selected],
+    () => (selected.size > 0 ? visibleFiles.filter((file) => selected.has(pathKey(file.path))) : visibleFiles),
+    [visibleFiles, selected],
   )
+
+  /** 每类歌词各有几首（给筛选勾选框显示数量），`unknown` 是还没识别出来或读不出来的。 */
+  const kindCounts = useMemo(() => {
+    const counts: Record<LocalLyricsKind, number> = { none: 0, untimed: 0, line: 0, word: 0, instrumental: 0 }
+    let unknown = 0
+    for (const file of files) {
+      const kind = kinds.get(pathKey(file.path))
+      if (kind === undefined || kind === null) unknown += 1
+      else counts[kind] += 1
+    }
+    return { ...counts, unknown }
+  }, [files, kinds])
+
+  /** 勾上 / 取消一个歌词类型。 */
+  const toggleKind = useCallback((kind: LocalLyricsKind) => {
+    setKindFilter((previous) => {
+      const next = new Set(previous)
+      if (!next.delete(kind)) next.add(kind)
+      return next
+    })
+    // 列表里的行会变，原来的选中与光标都作废。
+    setSelected(new Set())
+    setCursor({ anchor: -1, focus: -1 })
+  }, [])
 
   // ───────────────────────────── 检查与转换 ─────────────────────────────
 
@@ -311,7 +401,7 @@ export function useWordLyrics(initialFolder: string, initialFiles: BatchFile[] |
    * 有能换的就把结果交给界面去问用户（`pending`）。
    */
   const preview = useCallback(async () => {
-    const { phase: now, files: list, selected: chosen, pending: waiting } = stateRef.current
+    const { phase: now, visibleFiles: list, selected: chosen, pending: waiting } = stateRef.current
     if (now !== 'idle' || waiting) return
     const paths = (chosen.size > 0 ? list.filter((file) => chosen.has(pathKey(file.path))) : list).map((file) => file.path)
     if (paths.length === 0) return
@@ -337,7 +427,10 @@ export function useWordLyrics(initialFolder: string, initialFiles: BatchFile[] |
     if (!summary) return
     const lead = summary.cancelled ? `已取消（处理了 ${summary.processed}/${summary.total} 首）` : '歌词转逐字完成'
     report(`${lead}：${wordSummaryText(summary)}。`, summary.failed > 0)
-  }, [report, runStep])
+    // 换好的歌已经不是逐行歌词了，重新识别一下，列表里的类型与筛选计数跟着变。
+    const converted = summary.results.filter((result) => result.status === 'converted').map((result) => result.filePath)
+    if (converted.length > 0) void classifyPaths(converted, listToken.current, true)
+  }, [classifyPaths, report, runStep])
 
   /** 看完检查结果决定先不换。 */
   const dismiss = useCallback(() => {
@@ -368,6 +461,7 @@ export function useWordLyrics(initialFolder: string, initialFiles: BatchFile[] |
     setRecursive,
     dropped,
     files,
+    visibleFiles,
     marks,
     selected,
     cursor,
@@ -376,6 +470,12 @@ export function useWordLyrics(initialFolder: string, initialFiles: BatchFile[] |
     selectAll,
     clearSelection,
     targets,
+    kinds,
+    kindCounts,
+    kindFilter,
+    KIND_FILTERS,
+    toggleKind,
+    classifying,
     phase,
     working,
     cancelling,

@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import type { LocalLyricsKind } from './library'
 
 // 在线匹配（模块 10a）：歌词与标签编辑器、批量修改标签窗口共用的后端命令与类型。
 // 全部与 Rust 端（lp-core::online / lp-core::lyrics::batch）的 camelCase DTO 一一对应。
@@ -481,4 +482,36 @@ export function wordLyricsApply(files: string[]): Promise<WordLyricsSummary> {
 /** 订阅歌词转逐字的进度；返回取消订阅函数。 */
 export function onWordLyricsProgress(handler: (progress: WordLyricsProgress) => void): Promise<UnlistenFn> {
   return listen<WordLyricsProgress>('wordlyrics:progress', (event) => handler(event.payload))
+}
+
+/* ---- 本地歌词类型（「歌词转逐字」先识别曲库，再按类型筛选要处理的歌） ---- */
+
+/** 一首歌现有的歌词类型；`null` 表示读不出来（损坏、没有权限等）。 */
+export interface LyricsKindEntry {
+  filePath: string
+  kind: LocalLyricsKind | null
+}
+
+export interface LyricsKindScan {
+  total: number
+  entries: LyricsKindEntry[]
+}
+
+/** `lyrics:kinds:progress` 事件的载荷。 */
+export interface LyricsKindProgress {
+  completed: number
+  total: number
+}
+
+/**
+ * 识别这些音频文件现有的歌词类型（内嵌歌词优先，没有再看旁边同名的 `.lrc`），并把结论记进数据目录下的歌词类型索引；
+ * 文件没改过就直接用上次的结论。只读文件：不联网、不写音频。进度走 `lyrics:kinds:progress` 事件。
+ */
+export function scanLyricsKinds(files: string[]): Promise<LyricsKindScan> {
+  return invoke<LyricsKindScan>('scan_lyrics_kinds', { request: { files } })
+}
+
+/** 订阅歌词类型识别的进度；返回取消订阅函数。 */
+export function onLyricsKindProgress(handler: (progress: LyricsKindProgress) => void): Promise<UnlistenFn> {
+  return listen<LyricsKindProgress>('lyrics:kinds:progress', (event) => handler(event.payload))
 }
